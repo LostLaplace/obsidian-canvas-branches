@@ -1,0 +1,7 @@
+# Per-vault settings include paths to canvases.
+/data.json
+.obsidian/
+*.canvas
+.DS_Store
+node_modules/
+*.zip

@@ -9,7 +9,7 @@ function shortcuts(options, mac) {
   return [
     ["Tab", "Child", "Add a child to the selected card"],
     ["Enter", "Sibling / new", "Add a sibling, or a standalone card with nothing selected"],
-    [mac ? "⌘E" : "Ctrl E", "Edit text", "Edit the selected text card. F2 also works."],
+    ["Space", "Edit text", "Tap Space to keep typing in the selected card. " + (mac ? "⌘E" : "Ctrl E") + " and F2 also work. Hold Space and drag to pan."],
     ["←↑↓→", "Navigate", "Select the nearest card in that direction"],
     [mac ? "⇧ + arrows" : "Shift + arrows", "Move branch", "Shift + arrow keys move the whole branch"],
     ["B", "Select branch", "Select the card and its descendants"],
@@ -17,7 +17,7 @@ function shortcuts(options, mac) {
     [mac ? "⇧⌘↵" : "Ctrl Shift Enter", "Sibling (typing)", "Add a sibling while editing", true],
     ["Esc", "Finish editing", "Finish editing and keep the card selected", true],
     ["A", "Auto layout", "Switch the tree between auto layout and free-form"],
-    ["T", "Tidy branch", "Arrange just this branch once"],
+    ["T", "Tidy branch", "Fit the cards to their text and arrange this branch once"],
     ["M", "Map colors", "Toggle Mind Map colors and connected image paste on this canvas"],
     ["C", "Comment", "Switch a text card between comment and regular text"],
     [mac ? "⇧C" : "Shift C", "Add comment", "Attach an italic comment to the selected card"],
@@ -124,7 +124,10 @@ function decorate(c, enabled) {
   for (const n of c.nodes.values()) {
     const data = typeof n.text === "string" && n.getData();
     const text = data?.type === "text";
+    n.nodeEl.classList.toggle("cb-text", text);
     n.nodeEl.classList.toggle("cb-comment", text && data.canvasBranchesComment === true);
+    if (text) syncScroll(n);
+    else n.nodeEl.classList.remove("cb-scrollable");
     paint(n.nodeEl, enabled && text && !n.color ? levels.get(n) : null);
   }
   for (const edge of c.edges.values()) {
@@ -311,17 +314,48 @@ function beyond(parent, size, side) {
   const { along, length } = axes(side);
   return sign(side) > 0 ? parent[along] + parent[length] + levelGap : parent[along] - size[length] - levelGap;
 }
-function place(c, g, node, kind, fallback, size = { width: 200, height: 80 }) {
+const defaultCard = { width: 160, height: 40 };
+function visualSide(link, flexible) {
+  if (!link) return null;
+  if (!flexible) return link.side;
+  const sides = arrowSides(link.parent, link.child, link.side, opposite[link.side]);
+  return sides && sides[1] === opposite[sides[0]] ? sides[0] : link.side;
+}
+function clearAxis(nodes, fixedPos, size, axis, lenKey, fixedAxis, fixedLenKey, start, dir) {
+  const obstacles = nodes.filter(n =>
+    n[fixedAxis] < fixedPos + size[fixedLenKey] + gap &&
+    fixedPos < n[fixedAxis] + n[fixedLenKey] + gap);
+  let v = start;
+  if (dir > 0) {
+    for (const n of obstacles.sort((a, b) => a[axis] - b[axis])) {
+      if (n[axis] >= v + size[lenKey] + gap) break;
+      if (v < n[axis] + n[lenKey] + gap) v = Math.max(v, n[axis] + n[lenKey] + gap);
+    }
+  } else {
+    for (const n of obstacles.sort((a, b) => (b[axis] + b[lenKey]) - (a[axis] + a[lenKey]))) {
+      if (n[axis] + n[lenKey] + gap <= v) break;
+      if (v + size[lenKey] + gap > n[axis]) v = Math.min(v, n[axis] - size[lenKey] - gap);
+    }
+  }
+  return v;
+}
+function edgeGap(a, b) {
+  const dx = Math.max(0, a.x - (b.x + b.width), b.x - (a.x + a.width));
+  const dy = Math.max(0, a.y - (b.y + b.height), b.y - (a.y + a.height));
+  return Math.hypot(dx, dy);
+}
+function place(c, g, node, kind, fallback, size = defaultCard, flexible = true) {
   const link = g.incoming.get(node);
   const parent = kind === "child" ? node : kind === "sibling" ? link?.parent : null;
   const root = g.rootOf(node);
   const automatic = root?.getData().canvasBranchesLayout;
   const direction = automatic || fallback;
   const children = g.out.get(node) || [];
-  let side = (kind === "child" && children[0]?.side) || link?.side || direction;
+  const sideOf = l => visualSide(l, flexible && !automatic);
+  let side = (kind === "child" && sideOf(children[0])) || sideOf(link) || direction;
   if (direction === "both" && node === root && kind === "child" &&
-      children.every(l => l.side === "left" || l.side === "right")) {
-    const balance = children.reduce((sum, l) => sum + sign(l.side) * g.branch(l.child).size, 0);
+      children.every(l => { const s = sideOf(l); return s === "left" || s === "right"; })) {
+    const balance = children.reduce((sum, l) => sum + sign(sideOf(l)) * g.branch(l.child).size, 0);
     side = balance > 0 ? "left" : "right";
   }
   if (!opposite[side]) side = "right";
@@ -330,26 +364,54 @@ function place(c, g, node, kind, fallback, size = { width: 200, height: 80 }) {
   if (parent) {
     pos[along] = beyond(parent, size, side);
     pos[across] = parent[across] + (parent[breadth] - size[breadth]) / 2;
-    if (kind === "child") {
-      const siblings = (g.out.get(parent) || []).filter(l => l.side === side);
-      for (const { child } of siblings) pos[across] = Math.max(pos[across], child[across] + child[breadth] + gap);
-    }
   }
   if (kind === "sibling" && node) {
     pos[along] = node[along];
     pos[across] = node[across] + node[breadth] + gap;
   }
   if (parent && automatic) {
-    if (kind === "sibling") pos[across] = node[across] + 1;
+    if (kind === "child") {
+      const siblings = (g.out.get(parent) || []).filter(l => l.side === side);
+      for (const { child } of siblings) pos[across] = Math.max(pos[across], child[across] + child[breadth] + gap);
+    } else if (kind === "sibling") {
+      pos[across] = node[across] + 1;
+    }
     return { parent, pos, size, side };
   }
-  // Skip occupied intervals in one pass. A group is a container, not an obstacle.
-  const obstacles = [...c.nodes.values()].filter(n => n.getData().type !== "group" &&
-    n[along] < pos[along] + size[length] + gap && pos[along] < n[along] + n[length] + gap);
-  for (const n of obstacles.sort((a,b) => a[across] - b[across])) {
-    if (pos[across] + size[breadth] + gap > n[across])
-      pos[across] = Math.max(pos[across], n[across] + n[breadth] + gap);
+  // Search both sides along the cross-axis, with an off-axis fallback if both
+  // directions are congested. A group is a container, not an obstacle.
+  const nodes = [...c.nodes.values()].filter(n => n.getData().type !== "group");
+  const anchor = kind === "sibling" && node ? node : parent;
+  const idealAlong = pos[along];
+  const idealAcross = anchor ? anchor[across] + (anchor[breadth] - size[breadth]) / 2 : pos[across];
+  const startPos = kind === "sibling" && node ? node[across] + node[breadth] + gap : pos[across];
+  const startNeg = kind === "sibling" && node ? node[across] - size[breadth] - gap : pos[across];
+  const candidates = [
+    { [along]: idealAlong, [across]: clearAxis(nodes, idealAlong, size, across, breadth, along, length, startPos, 1), off: 0, bias: 0 },
+    { [along]: idealAlong, [across]: clearAxis(nodes, idealAlong, size, across, breadth, along, length, startNeg, -1), off: 0, bias: 1 }
+  ];
+  const onParentSide = v => !parent || (sign(side) > 0
+    ? v >= parent[along] + parent[length] + gap
+    : v + size[length] <= parent[along] - gap);
+  if (kind === "sibling" && node) {
+    for (const dir of [sign(side), -sign(side)]) {
+      const start = dir > 0 ? node[along] + node[length] + gap : node[along] - size[length] - gap;
+      const v = clearAxis(nodes, idealAcross, size, along, length, across, breadth, start, dir);
+      if (onParentSide(v)) candidates.push({ [along]: v, [across]: idealAcross, off: 1, bias: dir === sign(side) ? 2 : 3 });
+    }
+  } else if (kind === "child" && parent) {
+    const v = clearAxis(nodes, idealAcross, size, along, length, across, breadth, idealAlong, sign(side));
+    if (onParentSide(v)) candidates.push({ [along]: v, [across]: idealAcross, off: 1, bias: 2 });
   }
+  const score = cand => (anchor
+    ? edgeGap(anchor, { x: cand.x, y: cand.y, ...size })
+    : Math.abs(cand[across] - idealAcross)) + (cand.off ? 240 : 0);
+  const best = candidates.reduce((a, b) => {
+    const sa = score(a), sb = score(b);
+    return Math.abs(sa - sb) < 0.5 ? (a.bias <= b.bias ? a : b) : (sa < sb ? a : b);
+  });
+  pos.x = best.x;
+  pos.y = best.y;
   return { parent, pos, size, side };
 }
 
@@ -449,11 +511,156 @@ function resize(c, node, width, height) {
   return true;
 }
 
+const minCard = 28, pad = 12, scrollThreshold = 360, maxAutoHeight = 480, maxAspect = 1.5;
+function syncScroll(node) {
+  const el = node.child?.previewMode?.renderer?.previewEl;
+  if (!el?.isConnected) return;
+  const scrollable = el.scrollHeight > scrollThreshold && el.scrollHeight > el.clientHeight + 8;
+  node.nodeEl.classList.toggle("cb-scrollable", scrollable);
+  if (!scrollable && el.scrollTop) el.scrollTop = 0;
+}
+function syncEditorScroll(view) {
+  const scroller = view?.scrollDOM;
+  if (!scroller) return;
+  const scrollable = view.contentHeight > scrollThreshold && view.contentHeight > scroller.clientHeight + 8;
+  scroller.classList.toggle("cb-scrollable", scrollable);
+  if (!scrollable && scroller.scrollTop) scroller.scrollTop = 0;
+}
+function cardBorders(node, compact) {
+  const box = node.nodeEl.querySelector?.(".canvas-node-container");
+  const cs = box ? node.nodeEl.ownerDocument.defaultView.getComputedStyle(box) : null;
+  const x = cs ? (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0) : (compact ? 4 : 2);
+  const y = Math.max(compact ? 4 : 2, cs ? (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0) : 0);
+  return { x, y };
+}
+function measureHeightAt(node, width) {
+  const el = node.child?.previewMode?.renderer?.previewEl;
+  if (!el?.isConnected || !el.clientWidth) return null;
+  if (!node.text.trim()) return defaultCard.height;
+  node.nodeEl.classList.add("cb-text");
+  const compact = node.nodeEl.matches("[data-cb-depth], .cb-comment");
+  const border = cardBorders(node, compact);
+  const old = el.style.height, oldWidth = el.style.width;
+  let height;
+  try {
+    el.style.width = Math.max(1, width - border.x) + "px";
+    el.style.height = "1px";
+    el.classList.add("cb-measuring");
+    height = el.scrollHeight + pad + border.y;
+  } finally {
+    el.classList.remove("cb-measuring");
+    el.style.height = old;
+    el.style.width = oldWidth;
+  }
+  return Math.max(minCard, Math.ceil((height - 0.5) / 4) * 4);
+}
+function maxHeightForWidth(width) {
+  return Math.min(maxAutoHeight, Math.max(defaultCard.height, Math.round(width * maxAspect)));
+}
+// Keep text visible as a card is narrowed, slim it back down as it widens, and
+// stop narrowing before the card turns into an awkwardly tall column.
+function reflowWidthAndHeight(desiredWidth, measureHeight, state) {
+  const w = Math.max(minCard, Math.round(desiredWidth));
+  const h = measureHeight(w);
+  if (h == null) return null;
+  const limit = maxHeightForWidth(w);
+  if (h <= limit) {
+    state.lastValidWidth = w;
+    return { width: w, height: h };
+  }
+  const upper = Math.max(state.lastValidWidth || 0, state.startWidth);
+  if (w < upper) {
+    if (state.cutoff == null) {
+      const upperH = measureHeight(upper);
+      if (upperH != null && upperH <= maxHeightForWidth(upper)) {
+        let lo = minCard, hi = upper;
+        while (hi - lo > 4) {
+          const mid = Math.round(((lo + hi) / 2) / 4) * 4;
+          if (mid === lo || mid === hi) break;
+          const mh = measureHeight(mid);
+          if (mh != null && mh <= maxHeightForWidth(mid)) hi = mid;
+          else lo = mid;
+        }
+        state.cutoff = { width: hi, height: measureHeight(hi) ?? upperH };
+      } else {
+        state.cutoff = false;
+      }
+    }
+    if (state.cutoff) return state.cutoff;
+  }
+  return { width: w, height: Math.min(h, limit) };
+}
+function reflowableNode(node, options) {
+  let release;
+  const restorePointer = wrap(node, "onResizePointerdown", original => (event, side) => {
+    release?.();
+    if (!options.autoFit || !isText(node) || node.canvas.readonly ||
+        !event.isPrimary || event.button !== 0 || !(side?.includes("left") || side?.includes("right")))
+      return original(event, side);
+    const start = { x: node.x, y: node.y, width: node.width, height: node.height };
+    const midY = start.y + start.height / 2;
+    const leftEdge = start.x, rightEdge = start.x + start.width;
+    const anchorRight = side.includes("left");
+    const anchorTop = side.includes("bottom") && !side.includes("top");
+    const anchorBottom = side.includes("top") && !side.includes("bottom");
+    const state = { startWidth: start.width, lastValidWidth: null, cutoff: null };
+    const restoreMove = wrap(node, "moveAndResize", origMove => rect => {
+      const size = reflowWidthAndHeight(rect.width, w => measureHeightAt(node, w), state);
+      if (!size) return origMove(rect);
+      const x = anchorRight ? rightEdge - size.width : leftEdge;
+      const y = anchorTop ? start.y
+        : anchorBottom ? start.y + start.height - size.height
+        : Math.round(midY - size.height / 2);
+      const result = origMove({ x, y, width: size.width, height: size.height });
+      syncScroll(node);
+      return result;
+    });
+    const win = node.canvas.wrapperEl.ownerDocument.defaultView;
+    const onKey = e => { if (e.key === "Escape") release?.(); };
+    const events = ["pointerup", "pointercancel", "blur"];
+    release = () => {
+      for (const type of events) win.removeEventListener(type, release, true);
+      win.removeEventListener("keydown", onKey, true);
+      restoreMove();
+      release = null;
+    };
+    for (const type of events) win.addEventListener(type, release, true);
+    win.addEventListener("keydown", onKey, true);
+    try { return original(event, side); }
+    catch (error) { release?.(); throw error; }
+  });
+  return () => { release?.(); restorePointer(); };
+}
+function installResizeReflow(c, options) {
+  const nodes = new Map();
+  function add(node) {
+    if (!nodes.has(node) && typeof node.onResizePointerdown === "function")
+      nodes.set(node, reflowableNode(node, options));
+  }
+  const restoreAdd = wrap(c, "addNode", original => node => {
+    const result = original(node);
+    add(node);
+    return result;
+  });
+  const restoreRemove = wrap(c, "removeNode", original => node => {
+    const result = original(node);
+    nodes.get(node)?.();
+    nodes.delete(node);
+    return result;
+  });
+  for (const node of c.nodes.values()) add(node);
+  return () => {
+    restoreAdd();
+    restoreRemove();
+    for (const restore of nodes.values()) restore();
+  };
+}
 function measureCard(node, shrinkOnly = false) {
   const c = node.canvas;
   const cm = node.child?.editMode?.cm;
   const el = cm?.contentDOM || node.child?.previewMode?.renderer?.previewEl;
   if (!el?.isConnected || !el.clientWidth || c.readonly || c.nodes.get(node.id) !== node) return null;
+  node.nodeEl.classList.add("cb-text");
   const context = el.ownerDocument.createElement("canvas").getContext("2d");
   context.font = el.ownerDocument.defaultView.getComputedStyle(el).font;
   const text = cm ? cm.state.doc.toString() : node.text;
@@ -467,29 +674,25 @@ function measureCard(node, shrinkOnly = false) {
   const round = n => Math.ceil(n / unit) * unit;
   const width = Math.min(shrinkOnly ? node.width : 480,
     Math.max(compact ? 100 : 180, round(longest + (compact ? 36 : 56))));
+  // Text plus even top/bottom padding and border: one line of 16px body text is 40px.
   let height;
-  if (cm) {
-    height = cm.contentHeight + 40;
+  if (!text.trim()) {
+    height = defaultCard.height;
+  } else if (cm) {
+    height = Math.max(minCard, Math.ceil((cm.contentHeight + pad + cardBorders(node, compact).y - 0.5) / 4) * 4);
   } else {
-    // Measure rendered Markdown in canvas units, independent of the current zoom.
-    const old = el.style.height, oldWidth = el.style.width;
-    try {
-      if (shrinkOnly) el.style.width = Math.max(1, width - 4) + "px";
-      el.style.height = "1px";
-      height = el.scrollHeight + (compact ? 16 : 32);
-    } finally {
-      el.style.height = old;
-      el.style.width = oldWidth;
-    }
+    height = measureHeightAt(node, width);
+    if (height == null) return null;
   }
-  height = Math.max(compact ? c.config.minContainerDimension : 80, round(height));
   if (shrinkOnly && height > node.height) return null;
   return { width, height };
 }
 
 function fit(node) {
   const size = measureCard(node);
-  return size && resize(node.canvas, node, size.width, size.height);
+  const changed = size && resize(node.canvas, node, size.width, size.height);
+  syncScroll(node);
+  return changed;
 }
 
 function commentPreset(data, size) {
@@ -514,12 +717,49 @@ function commentPreset(data, size) {
   return result;
 }
 
+// Remove an empty leaf text card once editing ends, restoring selection if it was active.
+function pruneEmpty(c, node, draft) {
+  if (c.readonly || node.destroyed || !isText(node) || c.nodes.get(node.id) !== node) return null;
+  if (node.text.trim()) return null;
+  const g = graph(c);
+  if (g.out.get(node)?.length) return null;
+  const wasSelected = !!c.selection?.has(node);
+  const parent = g.incoming.get(node)?.parent;
+  if (!draft) c.requestPushHistory?.run?.();
+  for (const edge of [...(c.getEdgesForNode?.(node) || [])]) c.removeEdge?.(edge);
+  c.removeNode(node);
+  if (draft?.firstBranch && draft.parent && c.nodes.get(draft.parent.id) === draft.parent &&
+      !(c.getEdgesForNode?.(draft.parent)?.length)) {
+    setLayout(draft.parent, null);
+  }
+  if (parent && c.nodes.get(parent.id) === parent) {
+    const next = graph(c);
+    const root = next.rootOf(parent);
+    const direction = root?.getData().canvasBranchesLayout;
+    if (direction) arrange(next, root, direction);
+  }
+  const back = [draft?.returnTo, parent].find(n => n && n !== node && c.nodes.get(n.id) === n) || null;
+  if (wasSelected && back) c.selectOnly?.(back);
+  c.requestSave?.();
+  return { removed: true, wasSelected, back };
+}
+
+// Open the editor with the cursor after the last character.
+function editAtEnd(node, tries = 10) {
+  if (tries === 10 && !node.child?.editMode) node.startEditing();
+  const cm = node.child?.editMode?.cm;
+  if (!cm) { if (tries) setTimeout(() => editAtEnd(node, tries - 1), 20); return; }
+  cm.dispatch({ selection: { anchor: cm.state.doc.length } });
+  cm.focus();
+}
+
 class CanvasBranches extends Plugin {
   async onload() {
     this.options = { ...defaults, ...await this.loadData() };
     this.pending = new Map();
     this.patches = new Map();
     this.guides = new Map();
+    this.drafts = new WeakMap();
     this.register(() => {
       for (const timer of this.pending.values()) clearTimeout(timer);
       this.pending.clear();
@@ -553,23 +793,48 @@ class CanvasBranches extends Plugin {
         const node = view.state.field(editorInfoField, false)?.node;
         if (!isText(node)) return;
         this.node = node;
+        this.view = view;
+        syncEditorScroll(view);
       }
       update(update) {
-        if (!this.node || !update.docChanged) return;
+        if (!this.node) return;
+        if (update.docChanged || update.geometryChanged || update.viewportChanged)
+          syncEditorScroll(update.view);
+        if (!update.docChanged) return;
         this.changed = true;
         if (plugin.options.autoFit) plugin.schedule(this.node);
       }
       destroy() {
         if (!this.node) return;
         const node = this.node;
-        if (this.changed && plugin._loaded && plugin.options.autoFit) plugin.schedule(node);
+        const text = this.view.state.doc.toString();
+        if (this.changed && text.trim() && plugin._loaded && plugin.options.autoFit) plugin.schedule(node);
         // Escape closes the iframe but can leave Canvas in its editing state.
+        // Remove empty leaf cards on exit, and clear any scroll offset on kept cards.
         queueMicrotask(() => {
           if (!plugin._loaded || node.destroyed || node.child?.editMode) return;
+          const draft = plugin.drafts.get(node);
+          plugin.drafts.delete(node);
+          const c = node.canvas;
+          if (plugin.patches.has(c) && !text.trim() && !(node.text || "").trim()) {
+            clearTimeout(plugin.pending.get(node));
+            plugin.pending.delete(node);
+            const pruned = pruneEmpty(c, node, draft);
+            if (pruned) {
+              const doc = c.wrapperEl.ownerDocument;
+              if (pruned.wasSelected && doc.activeElement === doc.body && plugin.canvas() === c)
+                c.wrapperEl.focus({ preventScroll: true });
+              return;
+            }
+          }
           node.setIsEditing(false);
-          const { wrapperEl, selection } = node.canvas;
+          syncScroll(node);
+          node.child?.previewMode?.renderer?.onRendered?.(() => {
+            if (plugin._loaded && !node.destroyed && !node.child?.editMode) syncScroll(node);
+          });
+          const { wrapperEl, selection } = c;
           const doc = wrapperEl.ownerDocument;
-          if (selection.has(node) && doc.activeElement === doc.body && plugin.canvas() === node.canvas)
+          if (selection.has(node) && doc.activeElement === doc.body && plugin.canvas() === c)
             wrapperEl.focus({ preventScroll: true });
         });
       }
@@ -647,6 +912,7 @@ class CanvasBranches extends Plugin {
       this.guides.set(c, guide);
       renderGuide(guide, this.options, () => this.toggleMap(c));
       const restoreRouting = installRouting(c, this.options);
+      const restoreReflow = installResizeReflow(c, this.options);
       // Canvas caches its screen coordinates for hit testing. The pane size
       // stays the same when the guide wraps or hides, so refresh that cache.
       const observer = new ResizeObserver(() => {
@@ -715,7 +981,15 @@ class CanvasBranches extends Plugin {
       scope.keys.splice(scope.keys.indexOf(key), 1);
       scope.keys.unshift(key);
       c.handleSelectionDrag = drag;
+      // Obsidian stops manual resizing at 50px and defaults new cards to 250x60.
+      const minDimension = c.config.minContainerDimension;
+      const defaultSize = c.config.defaultTextNodeDimensions;
+      c.config.minContainerDimension = minCard;
+      c.config.defaultTextNodeDimensions = { ...defaultCard };
       this.patches.set(c, () => {
+        c.config.minContainerDimension = minDimension;
+        c.config.defaultTextNodeDimensions = defaultSize;
+        restoreReflow();
         restoreRouting();
         restoreMenu?.();
         c.menu?.menuEl?.querySelector(".cb-comment-toggle")?.remove();
@@ -723,7 +997,7 @@ class CanvasBranches extends Plugin {
         restoreImport();
         restorePaste();
         decorate(c, false);
-        for (const n of c.nodes.values()) n.nodeEl.classList.remove("cb-comment");
+        for (const n of c.nodes.values()) n.nodeEl.classList.remove("cb-text", "cb-comment", "cb-scrollable");
         observer.disconnect();
         guide.remove();
         this.guides.delete(c);
@@ -775,7 +1049,7 @@ class CanvasBranches extends Plugin {
     if (c.readonly) return;
     if (!file && node?.child?.editMode) node.child.showPreview(true);
     const firstBranch = kind === "child" && this.options.autoLayout && !c.getEdgesForNode(node).length;
-    const { parent, pos, size, side } = place(c, graph(c), node, kind, this.options.direction, dimensions);
+    const { parent, pos, size, side } = place(c, graph(c), node, kind, this.options.direction, dimensions, this.options.flexibleArrows);
     c.requestPushHistory?.run?.();
     const args = { pos, size, focus: false, save: false };
     const child = file ? c.createFileNode({ ...args, file }) : c.createTextNode(args);
@@ -797,6 +1071,7 @@ class CanvasBranches extends Plugin {
       return;
     }
     c.panIntoView(child.getBBox());
+    this.drafts.set(child, { returnTo: node, parent, firstBranch });
     child.attach();
     child.render();
     child.startEditing();
@@ -819,7 +1094,7 @@ class CanvasBranches extends Plugin {
       return;
     }
     if (id === "new" || id === "child" || id === "sibling") return this.create(c, node, id);
-    if (id === "edit") { node.startEditing(); return; }
+    if (id === "edit") { editAtEnd(node); return; }
     if (id === "fit") { this.schedule(node); return; }
     if (id === "select") { c.selectAll(graph(c).branch(node)); return; }
     if (id === "auto") {
@@ -836,6 +1111,11 @@ class CanvasBranches extends Plugin {
     if (id === "tidy") {
       const g = graph(c);
       c.requestPushHistory?.run?.();
+      // Shrink or grow each rendered text card to its content first.
+      for (const n of g.branch(node)) {
+        const size = isText(n) && !n.getData().canvasBranchesComment && measureCard(n);
+        if (size && (size.width !== n.width || size.height !== n.height)) n.moveAndResize({ x: n.x, y: n.y, ...size });
+      }
       arrange(g, node, g.incoming.get(node)?.side || node.getData().canvasBranchesLayout || this.options.direction);
       c.requestSave();
       return;
@@ -884,6 +1164,22 @@ class CanvasBranches extends Plugin {
     if (id === "edit" || id === "fit") return isText(node);
     return node.getData().type !== "group";
   }
+  spaceTap(c, node) {
+    const win = c.wrapperEl.ownerDocument.defaultView, start = Date.now();
+    const done = () => {
+      win.removeEventListener("keyup", up, true);
+      win.removeEventListener("pointerdown", done, true);
+      win.removeEventListener("blur", done);
+    };
+    const up = e => {
+      if (e.key !== " ") return;
+      done();
+      if (Date.now() - start < 400 && single(c) === node && !node.child?.editMode && !c.isDragging) editAtEnd(node);
+    };
+    win.addEventListener("keyup", up, true);
+    win.addEventListener("pointerdown", done, true);
+    win.addEventListener("blur", done);
+  }
   keydown(e, c) {
     if (!this.options.keys || e.defaultPrevented || e.isComposing || e.altKey ||
         c !== this.canvas() || c.isDragging) return;
@@ -904,10 +1200,15 @@ class CanvasBranches extends Plugin {
     }
     if (editing) return;
     if (mod && e.key.toLowerCase() === "e" && !e.shiftKey && isText(node) && !c.readonly) {
-      node.startEditing();
+      editAtEnd(node);
       return false;
     }
     if (e.ctrlKey || e.metaKey) return;
+    // A quick tap edits; holding Space and dragging still pans the canvas.
+    if (e.key === " " && !e.shiftKey && !e.repeat && this.allowed("edit", c, node)) {
+      this.spaceTap(c, node);
+      return;
+    }
     let id;
     if (arrows[e.key]) id = (e.shiftKey ? "move-" : "go-") + arrows[e.key];
     else if (!e.shiftKey && e.key.toLowerCase() === "m") id = "map";

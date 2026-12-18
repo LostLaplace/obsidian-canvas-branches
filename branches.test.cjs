@@ -5,8 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
-const { graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve } = vm.runInNewContext(
-  source + "\n;({ graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve })",
+const { graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty } = vm.runInNewContext(
+  source + "\n;({ graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty })",
   { module: {}, require: () => ({ Plugin: class {}, PluginSettingTab: class {} }) }
 );
 
@@ -115,7 +115,7 @@ test("placement accounts for image size before it creates the file card", () => 
   const c = board([[0,0],[-400,0,120,180]],[]);
   const { pos, size } = place(c, graph(c), c.list[0], "child", "left", {width:320,height:240});
   assert.equal(pos.x + size.width,-100);
-  assert.ok(pos.y >= 180);
+  assert.ok(pos.y >= 180 || pos.y + size.height <= 0);
 });
 
 test("cycles, shared children and reversed arrows move each descendant once", () => {
@@ -171,3 +171,336 @@ for (const direction of ["both","right","left","top","bottom"]) {
     assert.deepEqual(c.list.map(n=>n.rect),before);
   });
 }
+
+test("measureCard sizes preview and edit cards to 40px without scrollbar wrapping", () => {
+  const mkClassList = () => {
+    const set = new Set();
+    return { add: (...xs) => xs.forEach(x => set.add(x)), remove: (...xs) => xs.forEach(x => set.delete(x)), has: x => set.has(x) };
+  };
+  const makeDoc = (charWidth, border) => ({
+    defaultView: {
+      getComputedStyle: target => target.isBox
+        ? { borderLeftWidth: border + "px", borderRightWidth: border + "px", borderTopWidth: border + "px", borderBottomWidth: border + "px" }
+        : { font: "16px sans-serif" }
+    },
+    createElement: () => ({ getContext: () => ({ measureText: s => ({ width: s.length * charWidth }) }) })
+  });
+  const doc = makeDoc(7.2, 2);
+  const el = {
+    isConnected: true, clientWidth: 100, ownerDocument: doc,
+    style: { height: "", width: "" }, classList: mkClassList(),
+    get scrollHeight() {
+      // Simulate a focused card that would wrap to 2 lines if measured without
+      // .cb-measuring (scrollbar takes 12px) or without updating width first.
+      const w = parseFloat(this.style.width) || 100;
+      const effective = this.classList.has("cb-measuring") ? w : w - 12;
+      return effective - 24 < 15 * 7.2 ? 48 : 24;
+    }
+  };
+  const node = {
+    id: "n1", width: 250, height: 60, text: "this one is new",
+    nodeEl: {
+      classList: mkClassList(), ownerDocument: doc,
+      matches: () => true, querySelector: () => ({ isBox: true })
+    },
+    child: { previewMode: { renderer: { previewEl: el } } }
+  };
+  node.canvas = { readonly: false, nodes: new Map([["n1", node]]) };
+  assert.deepEqual({ ...measureCard(node) }, { width: 144, height: 40 });
+  assert.equal(el.classList.has("cb-measuring"), false);
+  assert.deepEqual([el.style.width, el.style.height], ["", ""]);
+  assert.equal(node.nodeEl.classList.has("cb-text"), true);
+
+  // Edit mode matches preview height (including subpixel fractions like 24.2px).
+  node.child.editMode = {
+    cm: { contentDOM: { isConnected: true, clientWidth: 140, ownerDocument: doc }, state: { doc: { toString: () => "this one is new" } }, contentHeight: 24.2 }
+  };
+  assert.deepEqual({ ...measureCard(node) }, { width: 144, height: 40 });
+
+  // Empty card keeps default height instead of collapsing to minCard.
+  node.child.editMode.cm.state.doc.toString = () => "";
+  node.child.editMode.cm.contentHeight = 0;
+  assert.deepEqual({ ...measureCard(node) }, { width: 100, height: 40 });
+});
+
+test("free-form sibling searches both directions instead of bulldozing past unrelated branches", () => {
+  // Parent on the left, three right-side siblings stacked vertically, plus an unrelated branch below.
+  const c = board([
+    [824, 42, 288, 60],   // 0: parent
+    [1212, -78, 136, 60], // 1: top sibling
+    [1212, 8, 284, 68],   // 2: middle sibling
+    [1212, 102, 100, 60], // 3: bottom sibling
+    [1092, 242, 220, 72]  // 4: unrelated branch below
+  ], [[0, 1], [0, 2], [0, 3]]);
+  const top = place(c, graph(c), c.list[1], "sibling", "both");
+  assert.deepEqual([top.pos.x, top.pos.y], [1212, -158]);
+});
+
+test("free-form sibling falls back off-axis when both sides of its row are congested", () => {
+  // Parent above; target card boxed in on the left and by a long row of cards to the right.
+  const c = board([
+    [-84, 92, 164, 60],   // 0: parent (building Skills)
+    [-280, 300, 172, 56], // 1: target (leaning into AI)
+    [-520, 276, 136, 48], // 2: left sibling
+    [-900, 188, 260, 112],// 3: left subtree
+    [-6, 346, 344, 60],   // 4: right sibling
+    [434, 310, 220, 192], // 5: right link card
+    [858, 222, 168, 68],  // 6: unrelated branch
+    [1092, 242, 220, 72], // 7: unrelated branch
+    [1354, 298, 144, 48], // 8: far-right leaf
+    [-280, 460, 288, 48]  // 9: child below target
+  ], [[0, 1, "bottom"], [0, 2, "bottom"], [0, 4, "bottom"], [1, 9, "bottom"]]);
+  const res = place(c, graph(c), c.list[1], "sibling", "both");
+  assert.equal(res.parent, c.list[0]);
+  assert.equal(res.side, "bottom");
+  // Stays locally above the target and below the parent, not teleported to x=1538 or x=-1100.
+  assert.ok(res.pos.x > -400 && res.pos.x < 0);
+  assert.ok(res.pos.y >= c.list[0].y + c.list[0].height + 40);
+  for (const o of c.list) {
+    assert.ok(res.pos.x + res.size.width <= o.x || o.x + o.width <= res.pos.x ||
+      res.pos.y + res.size.height <= o.y || o.y + o.height <= res.pos.y);
+  }
+});
+
+test("free-form placement respects the visual side when flexible arrows are enabled", () => {
+  // Stored as fromSide="right", but the child was dragged directly below its parent.
+  const c = board([[0, 0, 200, 60], [20, 200, 200, 60]], [[0, 1, "right"]]);
+  const flex = place(c, graph(c), c.list[1], "sibling", "both", { width: 160, height: 40 }, true);
+  assert.equal(flex.side, "bottom");
+  assert.equal(flex.pos.y, 200);
+  assert.equal(flex.pos.x, 260);
+  const fixed = place(c, graph(c), c.list[1], "sibling", "both", { width: 160, height: 40 }, false);
+  assert.equal(fixed.side, "right");
+  assert.equal(fixed.pos.x, 20);
+  assert.equal(fixed.pos.y, 300);
+});
+
+test("tall cards stay aligned when space is open right above or below them", () => {
+  const c = board([
+    [-120, -420, 420, 380], // 0: parent
+    [560, -1014, 940, 784], // 1: tall image child
+    [510, -220, 1039, 522]  // 2: obstacle directly below
+  ], [[0, 1, "right"]]);
+  const res = place(c, graph(c), c.list[1], "sibling", "both");
+  assert.equal(res.pos.x, 560);
+  assert.equal(res.pos.y, -1094);
+});
+
+test("auto-layout placement still appends children and inserts siblings right after the selection", () => {
+  const c = board([[0, 0, 180, 60], [280, 0, 180, 60], [280, 100, 180, 60]], [[0, 1], [0, 2]]);
+  c.list[0].getData = () => ({ type: "text", ...c.list[0].rect, canvasBranchesLayout: "right" });
+  const sib = place(c, graph(c), c.list[1], "sibling", "both");
+  assert.equal(sib.pos.y, 1);
+  const child = place(c, graph(c), c.list[0], "child", "both");
+  assert.equal(child.pos.y, 200);
+});
+
+test("syncScroll disables scrolling and resets scrollTop on short cards, allowing it only for long overflowing text", () => {
+  const mkClassList = () => {
+    const set = new Set();
+    return {
+      toggle: (cls, force) => (force ? set.add(cls) : set.delete(cls)),
+      has: cls => set.has(cls)
+    };
+  };
+  const el = { isConnected: true, scrollHeight: 40, clientHeight: 36, scrollTop: 12 };
+  const node = { nodeEl: { classList: mkClassList() }, child: { previewMode: { renderer: { previewEl: el } } } };
+
+  // Short card: never scrollable, scrollTop reset to 0.
+  syncScroll(node);
+  assert.equal(node.nodeEl.classList.has("cb-scrollable"), false);
+  assert.equal(el.scrollTop, 0);
+
+  // Medium card slightly overflowing (still <= 360px): still not scrollable.
+  el.scrollHeight = 160; el.clientHeight = 90; el.scrollTop = 20;
+  syncScroll(node);
+  assert.equal(node.nodeEl.classList.has("cb-scrollable"), false);
+  assert.equal(el.scrollTop, 0);
+
+  // Long card (> 360px) that overflows: scrollable, keeps scrollTop.
+  el.scrollHeight = 520; el.clientHeight = 240; el.scrollTop = 80;
+  syncScroll(node);
+  assert.equal(node.nodeEl.classList.has("cb-scrollable"), true);
+  assert.equal(el.scrollTop, 80);
+
+  // Long card resized tall enough to fit all content: disables scrollbar and resets scrollTop.
+  el.clientHeight = 520;
+  syncScroll(node);
+  assert.equal(node.nodeEl.classList.has("cb-scrollable"), false);
+  assert.equal(el.scrollTop, 0);
+
+  // Editor iframe follows the same rule.
+  const scroller = { clientHeight: 36, scrollTop: 10, classList: mkClassList() };
+  syncEditorScroll({ contentHeight: 40, scrollDOM: scroller });
+  assert.equal(scroller.classList.has("cb-scrollable"), false);
+  assert.equal(scroller.scrollTop, 0);
+  scroller.clientHeight = 200; scroller.scrollTop = 40;
+  syncEditorScroll({ contentHeight: 500, scrollDOM: scroller });
+  assert.equal(scroller.classList.has("cb-scrollable"), true);
+  assert.equal(scroller.scrollTop, 40);
+});
+
+test("pruneEmpty removes an empty draft card, restores selection, and reverts firstBranch auto-layout", () => {
+  const c = board([[0, 0, 180, 60], [280, 0, 160, 40]], [[0, 1]]);
+  const [parent, draft] = c.list;
+  parent.text = "Topic";
+  draft.text = "   ";
+  let parentData = { type: "text", ...parent.rect, canvasBranchesLayout: "both" };
+  parent.getData = () => ({ ...parentData });
+  parent.setData = next => { parentData = { ...next }; };
+  c.selection = new Set([draft]);
+  c.getEdgesForNode = n => c.edges.filter(e => e.from.node === n || e.to.node === n);
+  c.removeEdge = e => { const i = c.edges.indexOf(e); if (i >= 0) c.edges.splice(i, 1); };
+  c.removeNode = n => { c.nodes.delete(n.id); c.selection.delete(n); };
+  c.selectOnly = n => { c.selection = new Set([n]); };
+  let saved = 0, history = 0;
+  c.requestSave = () => { saved++; };
+  c.requestPushHistory = { run: () => { history++; } };
+
+  const res = pruneEmpty(c, draft, { returnTo: parent, parent, firstBranch: true });
+  assert.deepEqual({ ...res }, { removed: true, wasSelected: true, back: parent });
+  assert.equal(c.nodes.has(draft.id), false);
+  assert.equal(c.edges.length, 0);
+  assert.equal(parent.getData().canvasBranchesLayout, undefined);
+  assert.deepEqual([...c.selection], [parent]);
+  assert.equal(saved, 1);
+  assert.equal(history, 0);
+});
+
+test("pruneEmpty keeps cards with text or children, respects click-away selection, and pushes history for non-drafts", () => {
+  const c = board([[0, 0, 180, 60], [280, 0, 160, 40], [540, 0, 160, 40], [280, 120, 160, 40]], [[0, 1], [1, 2], [0, 3]]);
+  const [root, emptyParent, leaf, other] = c.list;
+  root.text = "Root";
+  emptyParent.text = "";
+  leaf.text = "";
+  other.text = "Keep me";
+  c.selection = new Set([other]);
+  c.getEdgesForNode = n => c.edges.filter(e => e.from.node === n || e.to.node === n);
+  c.removeEdge = e => { const i = c.edges.indexOf(e); if (i >= 0) c.edges.splice(i, 1); };
+  c.removeNode = n => { c.nodes.delete(n.id); c.selection.delete(n); };
+  c.selectOnly = n => { c.selection = new Set([n]); };
+  let history = 0;
+  c.requestSave = () => {};
+  c.requestPushHistory = { run: () => { history++; } };
+
+  // Never delete a card with children or non-empty text.
+  assert.equal(pruneEmpty(c, emptyParent, null), null);
+  assert.equal(pruneEmpty(c, other, null), null);
+  assert.equal(c.nodes.has(emptyParent.id), true);
+
+  // Removing an unselected empty leaf does not steal selection from `other`, and pushes history for non-drafts.
+  const res = pruneEmpty(c, leaf, null);
+  assert.deepEqual({ ...res }, { removed: true, wasSelected: false, back: emptyParent });
+  assert.equal(c.nodes.has(leaf.id), false);
+  assert.deepEqual([...c.selection], [other]);
+  assert.equal(history, 1);
+});
+
+test("pruneEmpty re-arranges an auto-layout tree after removing an aborted sibling", () => {
+  const c = board([[0, 0, 180, 60], [280, -50, 180, 60], [280, 50, 160, 40]], [[0, 1], [0, 2]]);
+  const [root, sibling, draft] = c.list;
+  root.text = "Root";
+  sibling.text = "Keep";
+  draft.text = "";
+  root.getData = () => ({ type: "text", ...root.rect, canvasBranchesLayout: "right" });
+  c.selection = new Set([draft]);
+  c.getEdgesForNode = n => c.edges.filter(e => e.from.node === n || e.to.node === n);
+  c.removeEdge = e => { const i = c.edges.indexOf(e); if (i >= 0) c.edges.splice(i, 1); };
+  c.removeNode = n => { c.nodes.delete(n.id); c.selection.delete(n); };
+  c.selectOnly = n => { c.selection = new Set([n]); };
+  c.requestSave = () => {};
+
+  const res = pruneEmpty(c, draft, { returnTo: sibling, parent: root, firstBranch: false });
+  assert.deepEqual({ ...res }, { removed: true, wasSelected: true, back: sibling });
+  assert.deepEqual([...c.selection], [sibling]);
+  // Remaining child snaps back to center vertically with root (y = 0).
+  assert.equal(sibling.y, 0);
+});
+
+test("reflowWidthAndHeight grows height when narrowed, slims when widened, and stops before weird proportions", () => {
+  // Simulate ~450px of single-line text wrapping at (width - 28)px per line, 24px/line + 16px chrome.
+  const measure = w => Math.ceil(450 / Math.max(16, w - 28)) * 24 + 16;
+  const state = { startWidth: 480, lastValidWidth: null, cutoff: null };
+
+  // Narrowing grows height to keep all text visible.
+  assert.deepEqual({ ...reflowWidthAndHeight(480, measure, state) }, { width: 480, height: 40 });
+  assert.deepEqual({ ...reflowWidthAndHeight(260, measure, state) }, { width: 260, height: 64 });
+  assert.deepEqual({ ...reflowWidthAndHeight(180, measure, state) }, { width: 180, height: 88 });
+
+  // Dragging way too narrow hits the pleasant-proportion cutoff (~1.5:1) instead of turning into a skinny strip.
+  const cut = reflowWidthAndHeight(40, measure, state);
+  assert.ok(cut.width >= 100 && cut.width <= 140);
+  assert.ok(cut.height <= Math.round(cut.width * 1.5));
+  assert.equal(cut.height, measure(cut.width));
+  // Further narrowing stays pinned at the cutoff without clipping.
+  assert.deepEqual({ ...reflowWidthAndHeight(28, measure, state) }, { ...cut });
+
+  // Widening back smoothly slims the card down again.
+  assert.deepEqual({ ...reflowWidthAndHeight(260, measure, state) }, { width: 260, height: 64 });
+  assert.deepEqual({ ...reflowWidthAndHeight(480, measure, state) }, { width: 480, height: 40 });
+
+  // Very long note (> 480px even at startWidth) caps height instead of freezing width.
+  const huge = w => Math.ceil(10000 / Math.max(16, w - 28)) * 24 + 16;
+  const hugeState = { startWidth: 480, lastValidWidth: null, cutoff: null };
+  assert.deepEqual({ ...reflowWidthAndHeight(360, huge, hugeState) }, { width: 360, height: 480 });
+  assert.deepEqual({ ...reflowWidthAndHeight(200, huge, hugeState) }, { width: 200, height: 300 });
+});
+
+test("reflowableNode anchors edges properly during horizontal drag and restores on Escape/pointerup", () => {
+  const listeners = new Map();
+  const win = {
+    addEventListener: (t, fn) => listeners.set(t, fn),
+    removeEventListener: (t) => listeners.delete(t),
+    getComputedStyle: target => target.isBox
+      ? { borderLeftWidth: "2px", borderRightWidth: "2px", borderTopWidth: "2px", borderBottomWidth: "2px" }
+      : { font: "16px sans-serif" }
+  };
+  const doc = { defaultView: win };
+  const mkClassList = () => {
+    const set = new Set();
+    return { add: (...xs) => xs.forEach(x => set.add(x)), remove: (...xs) => xs.forEach(x => set.delete(x)), toggle: (c, f) => (f ? set.add(c) : set.delete(c)), has: x => set.has(x) };
+  };
+  const previewEl = {
+    isConnected: true, clientWidth: 476, clientHeight: 36, scrollTop: 0,
+    style: { height: "", width: "" }, classList: mkClassList(),
+    get scrollHeight() {
+      const w = parseFloat(this.style.width) || 476;
+      return Math.ceil(450 / Math.max(16, w - 24)) * 24;
+    }
+  };
+  const node = {
+    id: "n1", x: 100, y: 200, width: 480, height: 40, text: "a somewhat longer sentence for testing reflow",
+    getData() { return { type: "text" }; },
+    nodeEl: { classList: mkClassList(), ownerDocument: doc, matches: () => true, querySelector: () => ({ isBox: true }) },
+    child: { previewMode: { renderer: { previewEl } } },
+    canvas: { readonly: false, wrapperEl: { ownerDocument: doc } },
+    moveAndResize(r) { Object.assign(this, r); },
+    onResizePointerdown() {}
+  };
+  const restore = reflowableNode(node, { autoFit: true });
+
+  // Dragging right edge narrower keeps left edge fixed and vertical center fixed.
+  node.onResizePointerdown({ isPrimary: true, button: 0 }, "right");
+  node.moveAndResize({ x: 100, y: 200, width: 260, height: 40 });
+  assert.deepEqual([node.x, node.y, node.width, node.height], [100, 188, 260, 64]);
+
+  // Dragging back wider slims height back to 40 and restores vertical center.
+  node.moveAndResize({ x: 100, y: 200, width: 480, height: 40 });
+  assert.deepEqual([node.x, node.y, node.width, node.height], [100, 200, 480, 40]);
+
+  // pointerup cleans up listeners and restores moveAndResize.
+  listeners.get("pointerup")();
+  assert.equal(listeners.size, 0);
+
+  // Dragging left edge narrower anchors right edge (100 + 480 = 580).
+  node.onResizePointerdown({ isPrimary: true, button: 0 }, "left");
+  node.moveAndResize({ x: 320, y: 200, width: 260, height: 40 });
+  assert.deepEqual([node.x, node.y, node.width, node.height], [320, 188, 260, 64]);
+
+  // Escape releases wrapper before Obsidian's cancel restores original rect.
+  listeners.get("keydown")({ key: "Escape" });
+  node.moveAndResize({ x: 100, y: 200, width: 480, height: 40 });
+  assert.deepEqual([node.x, node.y, node.width, node.height], [100, 200, 480, 40]);
+
+  restore();
+});

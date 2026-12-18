@@ -162,3 +162,65 @@
   background: #639de8;
   box-shadow: 5px 0 #92c852, 10px 0 #ebc946;
 }
+
+/* Compact text cards: equal vertical spacing above and below content, no outer
+   block margins, and a half-line gap only between content blocks. File cards
+   are left untouched. */
+.canvas-node.cb-text .canvas-node-content.markdown-embed .markdown-preview-sizer > div:not(.markdown-preview-pusher, .mod-ui) > :is(p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre, table, hr, .callout) {
+  margin-block: 0;
+}
+.canvas-node.cb-text .canvas-node-content.markdown-embed .markdown-preview-sizer > div:not(.markdown-preview-pusher, .mod-ui) + div:not(.markdown-preview-pusher, .mod-ui) > :first-child {
+  margin-block-start: 0.5em;
+}
+.canvas-node.cb-text .markdown-preview-pusher {
+  height: 0 !important;
+}
+.canvas-node.cb-text .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view {
+  scrollbar-gutter: auto;
+}
+.canvas-node.cb-text:not(.cb-scrollable) .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view {
+  overflow: hidden !important;
+}
+.canvas-node.cb-text .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view::before,
+.canvas-node.cb-text .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view::after {
+  min-height: 0;
+  max-height: none;
+  flex: 1 1 0;
+}
+.canvas-node.cb-text.cb-scrollable .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view::before,
+.canvas-node.cb-text.cb-scrollable .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view::after {
+  min-height: 6px;
+  flex: 1 0 6px;
+}
+.canvas-node.cb-text .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view > .markdown-preview-sizer {
+  flex: 0 0 auto;
+}
+.canvas-node .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view.cb-measuring {
+  overflow: hidden !important;
+  scrollbar-gutter: auto !important;
+}
+.canvas-node .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view.cb-measuring::before,
+.canvas-node .canvas-node-content.markdown-embed > .markdown-embed-content > .markdown-preview-view.cb-measuring::after {
+  display: none;
+}
+.markdown-source-view.mod-inside-iframe:not(:has(.inline-title)) > .cm-editor > .cm-scroller {
+  padding-inline: 12px;
+  scrollbar-gutter: auto;
+}
+.markdown-source-view.mod-inside-iframe:not(:has(.inline-title)) > .cm-editor > .cm-scroller:not(.cb-scrollable) {
+  overflow: hidden !important;
+}
+.markdown-source-view.mod-inside-iframe:not(:has(.inline-title)) > .cm-editor > .cm-scroller::before,
+.markdown-source-view.mod-inside-iframe:not(:has(.inline-title)) > .cm-editor > .cm-scroller::after {
+  min-height: 0;
+  max-height: none;
+  flex: 1 1 0;
+}
+.markdown-source-view.mod-inside-iframe:not(:has(.inline-title)) > .cm-editor > .cm-scroller.cb-scrollable::before,
+.markdown-source-view.mod-inside-iframe:not(:has(.inline-title)) > .cm-editor > .cm-scroller.cb-scrollable::after {
+  min-height: 6px;
+  flex: 1 0 6px;
+}
+.markdown-source-view.mod-inside-iframe:not(:has(.inline-title)) > .cm-editor > .cm-scroller > .cm-sizer {
+  flex: 0 0 auto;
+}

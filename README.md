@@ -52,10 +52,17 @@ Open a blank canvas and give this a spin:
 
 Canvas Branches is a **desktop-only** plugin requiring **Obsidian 1.15.1** or later with the **Canvas** core plugin enabled.
 
+### Install with BRAT (recommended for now)
+
+1. Install and enable the [BRAT](https://obsidian.md/plugins?id=obsidian42-brat) community plugin.
+2. Open **Settings → BRAT → Add beta plugin**.
+3. Paste `Max-Jesch/obsidian-canvas-branches` and click **Add plugin**.
+4. Enable **Canvas Branches** under **Settings → Community plugins**.
+
 ### Manual install
 
-1. Create `.obsidian/plugins/canvas-branches/` inside your vault.
-2. Copy `main.js`, `manifest.json`, and `styles.css` from this repository into that folder.
+1. Download `main.js`, `manifest.json`, and `styles.css` from the [latest release](https://github.com/Max-Jesch/obsidian-canvas-branches/releases/latest) (or copy them from this repository).
+2. Place them in `.obsidian/plugins/canvas-branches/` inside your vault.
 3. Reload Obsidian and enable **Canvas Branches** under **Settings → Community plugins**.
 
 > **Compatibility note:** If you currently use *Canvas Mindmap*, disable it first so its shortcuts don't overlap. *Advanced Canvas* is optional and works alongside it.

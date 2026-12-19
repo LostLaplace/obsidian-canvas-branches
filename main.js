@@ -1,4 +1,4 @@
-const { Plugin, PluginSettingTab, Setting, Notice, editorInfoField, Platform, setIcon } = require("obsidian");
+const { Plugin, PluginSettingTab, Notice, editorInfoField, Platform, setIcon, ItemView } = require("obsidian");
 const { ViewPlugin } = require("@codemirror/view");
 
 const defaults = { direction: "both", autoLayout: true, dragBranch: true, autoFit: true, keys: true, guide: true, maps: [], flexibleArrows: true };
@@ -540,16 +540,14 @@ function measureHeightAt(node, width) {
   node.nodeEl.classList.add("cb-text");
   const compact = node.nodeEl.matches("[data-cb-depth], .cb-comment");
   const border = cardBorders(node, compact);
-  const old = el.style.height, oldWidth = el.style.width;
+  const oldWidth = el.style.width;
   let height;
   try {
     el.style.width = Math.max(1, width - border.x) + "px";
-    el.style.height = "1px";
     el.classList.add("cb-measuring");
     height = el.scrollHeight + pad + border.y;
   } finally {
     el.classList.remove("cb-measuring");
-    el.style.height = old;
     el.style.width = oldWidth;
   }
   return Math.max(minCard, Math.ceil((height - 0.5) / 4) * 4);
@@ -746,11 +744,92 @@ function pruneEmpty(c, node, draft) {
 
 // Open the editor with the cursor after the last character.
 function editAtEnd(node, tries = 10) {
+  if (node.destroyed) return;
   if (tries === 10 && !node.child?.editMode) node.startEditing();
   const cm = node.child?.editMode?.cm;
-  if (!cm) { if (tries) setTimeout(() => editAtEnd(node, tries - 1), 20); return; }
+  if (!cm) { if (tries) window.setTimeout(() => editAtEnd(node, tries - 1), 20); return; }
   cm.dispatch({ selection: { anchor: cm.state.doc.length } });
   cm.focus();
+}
+
+// Text cards use CodeMirror in an iframe. Listen inside that editor only.
+function createEditorPlugin(plugin) {
+  return ViewPlugin.fromClass(class {
+    constructor(view) {
+      const node = view.state.field(editorInfoField, false)?.node;
+      if (!isText(node)) return;
+      this.node = node;
+      this.view = view;
+      view.scrollDOM?.classList.add("cb-editor");
+      syncEditorScroll(view);
+    }
+    update(update) {
+      if (!this.node) return;
+      if (update.docChanged || update.geometryChanged || update.viewportChanged)
+        syncEditorScroll(update.view);
+      if (!update.docChanged) return;
+      this.changed = true;
+      if (plugin.options.autoFit) plugin.schedule(this.node);
+    }
+    destroy() {
+      if (!this.node) return;
+      this.view.scrollDOM?.classList.remove("cb-editor", "cb-scrollable");
+      const node = this.node;
+      const text = this.view.state.doc.toString();
+      if (this.changed && text.trim() && plugin._loaded && plugin.options.autoFit) plugin.schedule(node);
+      // Escape closes the iframe but can leave Canvas in its editing state.
+      // Remove empty leaf cards on exit, and clear any scroll offset on kept cards.
+      queueMicrotask(() => {
+        if (!plugin._loaded || node.destroyed || node.child?.editMode) return;
+        const draft = plugin.drafts.get(node);
+        plugin.drafts.delete(node);
+        const c = node.canvas;
+        if (plugin.patches.has(c) && !text.trim() && !(node.text || "").trim()) {
+          window.clearTimeout(plugin.pending.get(node));
+          plugin.pending.delete(node);
+          const pruned = pruneEmpty(c, node, draft);
+          if (pruned) {
+            const doc = c.wrapperEl.ownerDocument;
+            if (pruned.wasSelected && doc.activeElement === doc.body && plugin.canvas() === c)
+              c.wrapperEl.focus({ preventScroll: true });
+            return;
+          }
+        }
+        node.setIsEditing(false);
+        syncScroll(node);
+        node.child?.previewMode?.renderer?.onRendered?.(() => {
+          if (plugin._loaded && !node.destroyed && !node.child?.editMode) syncScroll(node);
+        });
+        const { wrapperEl, selection } = c;
+        const doc = wrapperEl.ownerDocument;
+        if (selection.has(node) && doc.activeElement === doc.body && plugin.canvas() === c)
+          wrapperEl.focus({ preventScroll: true });
+      });
+    }
+  });
+}
+
+function createDragHandler(plugin, c, original) {
+  return function drag(event, element, node) {
+    const root = node || single(c);
+    if (!root || c.readonly || c.selection.size > 1 || event.altKey || root.getData().type === "group")
+      return original.apply(this, arguments);
+    const together = (plugin.options.dragBranch || event.shiftKey) && !event.metaKey && !event.ctrlKey;
+    const branch = together ? graph(c).branch(root) : new Set([root]);
+    const { x, y } = root;
+    if (branch.size > 1) c.selectAll(branch);
+    let handlers;
+    try { handlers = original.apply(this, arguments); }
+    finally { if (branch.size > 1) c.selectOnly(root); }
+    if (handlers?.end) {
+      const end = handlers.end;
+      handlers.end = e => {
+        if (root.x !== x || root.y !== y) freeAfterMove(c, root);
+        return end(e);
+      };
+    }
+    return handlers;
+  };
 }
 
 class CanvasBranches extends Plugin {
@@ -761,7 +840,8 @@ class CanvasBranches extends Plugin {
     this.guides = new Map();
     this.drafts = new WeakMap();
     this.register(() => {
-      for (const timer of this.pending.values()) clearTimeout(timer);
+      this._cancelSpaceTap?.();
+      for (const timer of this.pending.values()) window.clearTimeout(timer);
       this.pending.clear();
       for (const restore of this.patches.values()) restore();
       this.patches.clear();
@@ -776,72 +856,19 @@ class CanvasBranches extends Plugin {
       const i = this.options.maps.indexOf(oldPath);
       if (i < 0) return;
       this.options.maps[i] = file.path;
-      this.saveData(this.options);
+      void this.saveData(this.options);
       this.track();
     }));
     this.registerEvent(this.app.vault.on("delete", file => {
       if (!this.options.maps.includes(file.path)) return;
       this.options.maps = this.options.maps.filter(path => path !== file.path);
-      this.saveData(this.options);
+      void this.saveData(this.options);
     }));
     workspace.onLayoutReady(() => this.track());
-
-    // Text cards use CodeMirror in an iframe. Listen inside that editor only.
-    const plugin = this;
-    this.registerEditorExtension(ViewPlugin.fromClass(class {
-      constructor(view) {
-        const node = view.state.field(editorInfoField, false)?.node;
-        if (!isText(node)) return;
-        this.node = node;
-        this.view = view;
-        syncEditorScroll(view);
-      }
-      update(update) {
-        if (!this.node) return;
-        if (update.docChanged || update.geometryChanged || update.viewportChanged)
-          syncEditorScroll(update.view);
-        if (!update.docChanged) return;
-        this.changed = true;
-        if (plugin.options.autoFit) plugin.schedule(this.node);
-      }
-      destroy() {
-        if (!this.node) return;
-        const node = this.node;
-        const text = this.view.state.doc.toString();
-        if (this.changed && text.trim() && plugin._loaded && plugin.options.autoFit) plugin.schedule(node);
-        // Escape closes the iframe but can leave Canvas in its editing state.
-        // Remove empty leaf cards on exit, and clear any scroll offset on kept cards.
-        queueMicrotask(() => {
-          if (!plugin._loaded || node.destroyed || node.child?.editMode) return;
-          const draft = plugin.drafts.get(node);
-          plugin.drafts.delete(node);
-          const c = node.canvas;
-          if (plugin.patches.has(c) && !text.trim() && !(node.text || "").trim()) {
-            clearTimeout(plugin.pending.get(node));
-            plugin.pending.delete(node);
-            const pruned = pruneEmpty(c, node, draft);
-            if (pruned) {
-              const doc = c.wrapperEl.ownerDocument;
-              if (pruned.wasSelected && doc.activeElement === doc.body && plugin.canvas() === c)
-                c.wrapperEl.focus({ preventScroll: true });
-              return;
-            }
-          }
-          node.setIsEditing(false);
-          syncScroll(node);
-          node.child?.previewMode?.renderer?.onRendered?.(() => {
-            if (plugin._loaded && !node.destroyed && !node.child?.editMode) syncScroll(node);
-          });
-          const { wrapperEl, selection } = c;
-          const doc = wrapperEl.ownerDocument;
-          if (selection.has(node) && doc.activeElement === doc.body && plugin.canvas() === c)
-            wrapperEl.focus({ preventScroll: true });
-        });
-      }
-    }));
+    this.registerEditorExtension(createEditorPlugin(this));
   }
   canvas() {
-    const view = this.app.workspace.activeLeaf?.view;
+    const view = this.app.workspace.getActiveViewOfType(ItemView);
     return view?.getViewType() === "canvas" ? view.canvas : null;
   }
   isMap(c) {
@@ -886,7 +913,7 @@ class CanvasBranches extends Plugin {
     if (!path) return;
     const on = !this.isMap(c);
     this.options.maps = on ? [...this.options.maps, path] : this.options.maps.filter(p => p !== path);
-    this.saveData(this.options);
+    void this.saveData(this.options);
     for (const canvas of this.patches.keys()) {
       if (canvas.view.file?.path === path) decorate(canvas, on);
     }
@@ -953,31 +980,11 @@ class CanvasBranches extends Plugin {
       decorate(c, this.isMap(c));
       const original = c.handleSelectionDrag;
       const own = Object.hasOwn(c, "handleSelectionDrag");
-      const plugin = this;
-      function drag(event, element, node) {
-        const root = node || single(c);
-        if (!root || c.readonly || c.selection.size > 1 || event.altKey || root.getData().type === "group")
-          return original.apply(this, arguments);
-        const together = (plugin.options.dragBranch || event.shiftKey) && !event.metaKey && !event.ctrlKey;
-        const branch = together ? graph(c).branch(root) : new Set([root]);
-        const { x, y } = root;
-        if (branch.size > 1) c.selectAll(branch);
-        let handlers;
-        try { handlers = original.apply(this, arguments); }
-        finally { if (branch.size > 1) c.selectOnly(root); }
-        if (handlers?.end) {
-          const end = handlers.end;
-          handlers.end = e => {
-            if (root.x !== x || root.y !== y) freeAfterMove(c, root);
-            return end(e);
-          };
-        }
-        return handlers;
-      }
+      const drag = createDragHandler(this, c, original);
       // Canvas registers arrows in its own scope before DOM listeners run.
       // Let the native bindings handle everything we leave untouched.
       const scope = c.view.scope;
-      const key = scope.register(null, null, event => plugin.keydown(event, c));
+      const key = scope.register(null, null, event => this.keydown(event, c));
       scope.keys.splice(scope.keys.indexOf(key), 1);
       scope.keys.unshift(key);
       c.handleSelectionDrag = drag;
@@ -1010,8 +1017,8 @@ class CanvasBranches extends Plugin {
     }
   }
   schedule(node, pass = 0) {
-    clearTimeout(this.pending.get(node));
-    this.pending.set(node, setTimeout(() => {
+    window.clearTimeout(this.pending.get(node));
+    this.pending.set(node, window.setTimeout(() => {
       this.pending.delete(node);
       const c = node.canvas;
       if (c.readonly || node.destroyed) return;
@@ -1082,7 +1089,7 @@ class CanvasBranches extends Plugin {
     if (id === "comment") {
       // Apply the style and size together so one Undo restores both. Never
       // reflow the branch or alter the card's Markdown for a preset change.
-      clearTimeout(this.pending.get(node));
+      window.clearTimeout(this.pending.get(node));
       this.pending.delete(node);
       const data = node.getData();
       c.requestPushHistory?.run?.();
@@ -1165,17 +1172,20 @@ class CanvasBranches extends Plugin {
     return node.getData().type !== "group";
   }
   spaceTap(c, node) {
+    this._cancelSpaceTap?.();
     const win = c.wrapperEl.ownerDocument.defaultView, start = Date.now();
     const done = () => {
       win.removeEventListener("keyup", up, true);
       win.removeEventListener("pointerdown", done, true);
       win.removeEventListener("blur", done);
+      if (this._cancelSpaceTap === done) this._cancelSpaceTap = null;
     };
     const up = e => {
       if (e.key !== " ") return;
       done();
-      if (Date.now() - start < 400 && single(c) === node && !node.child?.editMode && !c.isDragging) editAtEnd(node);
+      if (this._loaded && Date.now() - start < 400 && single(c) === node && !node.child?.editMode && !c.isDragging) editAtEnd(node);
     };
+    this._cancelSpaceTap = done;
     win.addEventListener("keyup", up, true);
     win.addEventListener("pointerdown", done, true);
     win.addEventListener("blur", done);
@@ -1226,34 +1236,82 @@ class CanvasBranches extends Plugin {
 }
 
 class BranchSettings extends PluginSettingTab {
-  display() {
-    const { containerEl: el, plugin } = this;
-    el.empty();
-    const save = async (key, value) => {
-      plugin.options[key] = value;
-      for (const [canvas, guide] of plugin.guides) {
-        renderGuide(guide, plugin.options, () => plugin.toggleMap(canvas));
-        if (key === "flexibleArrows") for (const edge of canvas.edges.values()) canvas.markMoved(edge);
-      }
-      await plugin.saveData(plugin.options);
-    };
-    const toggle = (key, name, desc) => new Setting(el).setName(name).setDesc(desc)
-      .addToggle(t => t.setValue(plugin.options[key]).onChange(v => save(key, v)));
+  getControlValue(key) {
+    return this.plugin.options[key];
+  }
+  async setControlValue(key, value) {
+    this.plugin.options[key] = value;
+    for (const [canvas, guide] of this.plugin.guides) {
+      renderGuide(guide, this.plugin.options, () => this.plugin.toggleMap(canvas));
+      if (key === "flexibleArrows") for (const edge of canvas.edges.values()) canvas.markMoved(edge);
+    }
+    await this.plugin.saveData(this.plugin.options);
+    if (key === "dragBranch") this.update();
+  }
+  getSettingDefinitions() {
     const mod = Platform.isMacOS ? "⌘" : "Ctrl";
-    new Setting(el).setName("Branch direction").setDesc("New trees and the Arrange branch command use this direction. Children follow existing branches.")
-      .addDropdown(d => d.addOptions({both:"Both sides",right:"Right",bottom:"Down",left:"Left",top:"Up"})
-        .setValue(plugin.options.direction).onChange(v => save("direction", v)));
-    toggle("autoLayout", "Auto layout for new trees", "Starts when you add a first child or create a standalone card. Press A to switch an existing tree. Moving a branch by hand switches its tree to free-form.");
-    toggle("dragBranch", "Drag descendants with their parent", "Hold " + mod + " while dragging to move just the card. Manual selections still work.");
-    toggle("flexibleArrows", "Flexible arrows", "Connect the facing sides as cards move. Turn off to show the original attachment points.");
-    toggle("autoFit", "Fit text while typing", "Grow or shrink edited cards up to 480 px wide, then wrap. Existing cards keep their size until edited.");
-    toggle("keys", "Canvas shortcuts", "Turn off to assign your own keys under Hotkeys → Canvas Branches.");
-    toggle("guide", "Show shortcut guide", "Pin the built-in shortcuts below each canvas title while Canvas shortcuts are on.");
-    new Setting(el).setName("Mind map").setHeading();
-    el.createEl("p", { text: "Press M on a canvas to color topics by depth. Select a text card and paste a screenshot to connect an image from your attachment folder. Paste inside the editor for an inline image." });
-    new Setting(el).setName("Keyboard reference").setHeading();
-    for (const [key, , action] of shortcuts(plugin.options, Platform.isMacOS))
-      new Setting(el).setName(action).controlEl.createEl("kbd", { text: key });
+    return [
+      {
+        name: "Branch direction",
+        desc: "Default direction for new trees and arranged branches. Children follow existing branches.",
+        control: {
+          type: "dropdown",
+          key: "direction",
+          options: { both: "Both sides", right: "Right", bottom: "Down", left: "Left", top: "Up" }
+        }
+      },
+      {
+        name: "Auto layout for new trees",
+        desc: "Starts when you add a first child or create a standalone card. Press A to switch an existing tree. Moving a branch by hand switches its tree to free-form.",
+        control: { type: "toggle", key: "autoLayout" }
+      },
+      {
+        name: "Drag descendants with their parent",
+        desc: "Hold " + mod + " while dragging to move just the card. Manual selections still work.",
+        control: { type: "toggle", key: "dragBranch" }
+      },
+      {
+        name: "Flexible arrows",
+        desc: "Connect the facing sides as cards move. Turn off to show the original attachment points.",
+        control: { type: "toggle", key: "flexibleArrows" }
+      },
+      {
+        name: "Fit text while typing",
+        desc: "Grow or shrink edited cards up to 480 px wide, then wrap. Existing cards keep their size until edited.",
+        control: { type: "toggle", key: "autoFit" }
+      },
+      {
+        name: "Canvas shortcuts",
+        desc: "Turn off to assign your own keys under Hotkeys → Canvas Branches.",
+        control: { type: "toggle", key: "keys" }
+      },
+      {
+        name: "Show shortcut guide",
+        desc: "Pin the built-in shortcuts below each canvas title while Canvas shortcuts are on.",
+        control: { type: "toggle", key: "guide" }
+      },
+      {
+        type: "group",
+        heading: "Mind map",
+        items: [
+          {
+            name: "Depth colors and screenshot paste",
+            desc: "Press M on a canvas to color topics by depth. Select a text card and paste a screenshot to connect an image from your attachment folder. Paste inside the editor for an inline image."
+          }
+        ]
+      },
+      {
+        type: "group",
+        heading: "Keyboard reference",
+        items: shortcuts(this.plugin.options, Platform.isMacOS).map(([key, , action]) => ({
+          name: action,
+          searchable: false,
+          render: setting => {
+            setting.controlEl.createEl("kbd", { text: key });
+          }
+        }))
+      }
+    ];
   }
 }
 module.exports = CanvasBranches;

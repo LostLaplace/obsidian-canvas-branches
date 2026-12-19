@@ -1,9 +1,10 @@
 {
   "id": "canvas-branches",
   "name": "Canvas Branches",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "minAppVersion": "1.15.1",
   "description": "Navigate and arrange branches, color topics by depth, attach screenshots and add comments on Canvas.",
   "author": "Maximilian Jesch",
+  "authorUrl": "https://github.com/Max-Jesch",
   "isDesktopOnly": true
 }

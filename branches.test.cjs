@@ -5,9 +5,18 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
-const { graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty } = vm.runInNewContext(
-  source + "\n;({ graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty })",
-  { module: {}, require: () => ({ Plugin: class {}, PluginSettingTab: class {} }) }
+const ItemView = class {};
+const { graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty, CanvasBranches, BranchSettings } = vm.runInNewContext(
+  source + "\n;({ graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty, CanvasBranches, BranchSettings })",
+  {
+    module: {},
+    require: () => ({
+      Plugin: class {},
+      PluginSettingTab: class { constructor(app, plugin) { this.app = app; this.plugin = plugin; } },
+      ItemView,
+      Platform: { isMacOS: false }
+    })
+  }
 );
 
 test("the three children in the screenshot leave through three different sides", () => {
@@ -503,4 +512,57 @@ test("reflowableNode anchors edges properly during horizontal drag and restores 
   assert.deepEqual([node.x, node.y, node.width, node.height], [100, 200, 480, 40]);
 
   restore();
+});
+
+test("canvas() resolves the active canvas view via getActiveViewOfType without workspace.activeLeaf", () => {
+  const fakeCanvas = { id: "c1" };
+  let requestedType = null;
+  let activeView = { getViewType: () => "canvas", canvas: fakeCanvas };
+  const plugin = Object.create(CanvasBranches.prototype);
+  plugin.app = {
+    workspace: {
+      getActiveViewOfType(type) {
+        requestedType = type;
+        return activeView;
+      }
+    }
+  };
+  assert.equal(plugin.canvas(), fakeCanvas);
+  assert.equal(requestedType, ItemView);
+
+  activeView = { getViewType: () => "markdown" };
+  assert.equal(plugin.canvas(), null);
+
+  activeView = null;
+  assert.equal(plugin.canvas(), null);
+});
+
+test("BranchSettings exposes declarative definitions, persists changes, and refreshes canvas guides/edges", async () => {
+  let saved = null, updated = 0, marked = 0, rendered = 0;
+  const edge = { id: "e1" };
+  const canvas = { edges: new Map([["e1", edge]]), markMoved: () => { marked++; } };
+  const guide = { empty: () => { rendered++; }, hidden: false };
+  const plugin = {
+    options: { direction: "both", autoLayout: true, dragBranch: true, autoFit: true, keys: false, guide: true, maps: [], flexibleArrows: true },
+    guides: new Map([[canvas, guide]]),
+    toggleMap: () => {},
+    saveData: async data => { saved = { ...data }; }
+  };
+  const tab = new BranchSettings({}, plugin);
+  tab.update = () => { updated++; };
+
+  const defs = tab.getSettingDefinitions();
+  assert.equal(defs[0].control.type, "dropdown");
+  assert.equal(defs[0].control.key, "direction");
+  assert.equal(tab.getControlValue("direction"), "both");
+
+  await tab.setControlValue("flexibleArrows", false);
+  assert.equal(plugin.options.flexibleArrows, false);
+  assert.equal(saved.flexibleArrows, false);
+  assert.equal(marked, 1);
+  assert.equal(rendered, 1);
+  assert.equal(updated, 0);
+
+  await tab.setControlValue("dragBranch", false);
+  assert.equal(updated, 1);
 });

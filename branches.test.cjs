@@ -6,8 +6,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
 const ItemView = class {};
-const { graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty, CanvasBranches, BranchSettings } = vm.runInNewContext(
-  source + "\n;({ graph, depths, arrange, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty, CanvasBranches, BranchSettings })",
+const { graph, depths, arrange, toggleSides, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty, CanvasBranches, BranchSettings } = vm.runInNewContext(
+  source + "\n;({ graph, depths, arrange, toggleSides, nearest, place, resize, shift, commentPreset, arrowSides, flexibleEdge, shortenCurve, measureCard, syncScroll, syncEditorScroll, reflowWidthAndHeight, reflowableNode, pruneEmpty, CanvasBranches, BranchSettings })",
   {
     module: {},
     require: () => ({
@@ -146,6 +146,45 @@ test("root balances new branches, sibling stays on the same side", () => {
   assert.equal(sibling.parent, c.list[0]);
   assert.equal(sibling.side, "right");
   assert.ok(sibling.pos.y > 80);
+});
+
+test("toggling sides balances by height, keeps the order and round-trips", () => {
+  // Four main branches on the right; the first has three children, and the
+  // arrow of the last one points back at the root.
+  const c = board([[0,0],[280,0],[280,200],[280,400],[280,600],[560,0],[560,120],[560,240]],
+    [[0,1],[0,2],[0,3],[4,0,"right",true],[1,5],[1,6],[1,7]]);
+  const root = c.list[0];
+  let layout;
+  root.setData = data => { layout = data.canvasBranchesLayout; };
+  const toggle = oneSide => {
+    const direction = toggleSides(graph(c), root, oneSide);
+    arrange(graph(c), root, direction);
+    assert.equal(layout, direction);
+    return direction;
+  };
+  const column = test => c.list.slice(1,5).filter(test).sort((a,b) => a.y - b.y).map(n => n.id);
+
+  // The reversed arrow starts out attached to the root's left side.
+  assert.equal(toggle("right"), "right");
+  assert.deepEqual(column(n => n.x > 0), [1,2,3,4]);
+  assert.equal(toggle("right"), "both");
+  assert.deepEqual(column(n => n.x > 0), [1]);
+  assert.deepEqual(column(n => n.x < 0), [2,3,4]);
+  assert.ok(c.list.slice(5).every(n => n.x > c.list[1].x));
+  const balanced = c.list.map(n => n.rect);
+
+  assert.equal(toggle("right"), "right");
+  assert.deepEqual(column(n => n.x > 0), [1,2,3,4]);
+  assert.equal(toggle("right"), "both");
+  assert.deepEqual(c.list.map(n => n.rect), balanced);
+  assert.equal(toggle("left"), "left");
+  assert.deepEqual(column(n => n.x < 0), [1,2,3,4]);
+  assert.deepEqual([root.x, root.y], [0,0]);
+});
+
+test("toggling sides leaves a card without children alone", () => {
+  const c = board([[0,0]], []);
+  assert.equal(toggleSides(graph(c), c.list[0], "right"), null);
 });
 
 test("navigation prefers the aligned neighbor without moving cards", () => {

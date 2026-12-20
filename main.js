@@ -17,6 +17,7 @@ function shortcuts(options, mac) {
     [mac ? "⇧⌘↵" : "Ctrl Shift Enter", "Sibling (typing)", "Add a sibling while editing", true],
     ["Esc", "Finish editing", "Finish editing and keep the card selected", true],
     ["A", "Auto layout", "Switch the tree between auto layout and free-form"],
+    ["S", "One / both sides", "Switch the tree between one side and balanced on both sides"],
     ["T", "Tidy branch", "Fit the cards to their text and arrange this branch once"],
     ["M", "Map colors", "Toggle Mind Map colors and connected image paste on this canvas"],
     ["C", "Comment", "Switch a text card between comment and regular text"],
@@ -450,6 +451,47 @@ function arrange(g, root, direction) {
       }
     }
   }
+}
+
+// Pick a side for every main branch, then lay the tree out again. Branches keep
+// their reading order: down the right side first, then down the left.
+function toggleSides(g, root, oneSide) {
+  const seen = new Set([root]), links = [];
+  for (const l of g.out.get(root) || []) if (!seen.has(l.child)) { seen.add(l.child); links.push(l); }
+  if (!links.length) return null;
+  const isLeft = l => l.side === "left";
+  const both = !(links.some(isLeft) && links.some(l => !isLeft(l)));
+  links.sort((a, b) => isLeft(a) - isLeft(b) || a.child.y - b.child.y || a.child.x - b.child.x);
+  const direction = both ? "both" : oneSide;
+  let split = links.length;
+  if (both) {
+    const span = node => {
+      let total = -gap;
+      for (const { child } of g.out.get(node) || []) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        total += span(child) + gap;
+      }
+      return Math.max(node.height, total);
+    };
+    const spans = links.map(l => span(l.child) + gap);
+    const all = spans.reduce((a, b) => a + b, 0);
+    let right = 0, best = Infinity;
+    spans.forEach((height, i) => {
+      right += height;
+      const uneven = Math.abs(all - 2 * right);
+      if (uneven < best) { best = uneven; split = i + 1; }
+    });
+  }
+  links.forEach(({ child, edge }, i) => {
+    const side = both ? (i < split ? "right" : "left") : oneSide;
+    const fromSide = edge.from.node === root ? side : opposite[side];
+    edge.setData({ ...edge.getData(), fromSide, toSide: opposite[fromSide] });
+    // arrange sorts by position, so these only need to be in the right order.
+    child.moveTo({ x: i, y: i });
+  });
+  setLayout(root, direction);
+  return direction;
 }
 
 function setLayout(root, direction) {
@@ -1115,6 +1157,22 @@ class CanvasBranches extends Plugin {
       new Notice(next ? "Auto layout on" : "Free-form layout");
       return;
     }
+    if (id === "sides") {
+      const g = graph(c);
+      // With nothing selected, use the largest tree on the canvas.
+      const root = node ? g.rootOf(node) : [...c.nodes.values()].filter(n => !g.incoming.has(n))
+        .sort((a, b) => g.branch(b).size - g.branch(a).size)[0];
+      if (!root || !g.out.get(root)?.length) return;
+      c.requestPushHistory?.run?.();
+      const { direction: preferred } = this.options;
+      const next = toggleSides(g, root, preferred === "both" ? "right" : preferred);
+      // Read the edges again: the sides have changed.
+      if (next) arrange(graph(c), root, next);
+      c.requestSave();
+      c.panIntoView((node || root).getBBox());
+      new Notice(next === "both" ? "Branches on both sides" : "Branches on one side");
+      return;
+    }
     if (id === "tidy") {
       const g = graph(c);
       c.requestPushHistory?.run?.();
@@ -1143,7 +1201,7 @@ class CanvasBranches extends Plugin {
     const commands = {
       map: "Toggle mind map for this canvas", comment: "Toggle comment style", "add-comment": "Attach a comment",
       new: "Add a standalone card", child: "Add child", sibling: "Add sibling",
-      edit: "Edit text card", fit: "Fit text card", select: "Select branch", tidy: "Arrange branch", auto: "Toggle auto layout for this tree"
+      edit: "Edit text card", fit: "Fit text card", select: "Select branch", tidy: "Arrange branch", auto: "Toggle auto layout for this tree", sides: "Toggle one side or both sides"
     };
     for (const [side, name] of Object.entries({left:"left",right:"right",top:"up",bottom:"down"})) {
       commands["go-" + side] = "Go " + name;
@@ -1166,7 +1224,7 @@ class CanvasBranches extends Plugin {
     if (id.startsWith("go-")) return !!node || !c.selection.size;
     if (id === "select") return !!node;
     if (c.readonly) return false;
-    if (id === "new") return true;
+    if (id === "new" || id === "sides") return true;
     if (!node) return false;
     if (id === "edit" || id === "fit") return isText(node);
     return node.getData().type !== "group";
@@ -1227,6 +1285,7 @@ class CanvasBranches extends Plugin {
     else if (!e.shiftKey && e.key === "Enter") id = node ? "sibling" : !c.selection.size && "new";
     else if (!e.shiftKey && e.key === "F2") id = "edit";
     else if (!e.shiftKey && e.key.toLowerCase() === "a") id = "auto";
+    else if (!e.shiftKey && e.key.toLowerCase() === "s") id = "sides";
     else if (!e.shiftKey && e.key.toLowerCase() === "t") id = "tidy";
     else if (!e.shiftKey && e.key.toLowerCase() === "b") id = "select";
     if (!id || !this.allowed(id, c, node)) return;

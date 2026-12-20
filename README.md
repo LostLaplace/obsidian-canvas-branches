@@ -41,6 +41,7 @@ Open a blank canvas and give this a spin:
 | Select a card and its descendants | `B` | `B` |
 | Fit cards to their text and tidy the branch once | `T` | `T` |
 | Toggle automatic layout for the tree | `A` | `A` |
+| Switch the tree between one side and balanced on both sides | `S` | `S` |
 | Toggle Mind Map mode (depth colors + image paste) | `M` | `M` |
 | Toggle comment styling on a card | `C` | `C` |
 | Attach a new connected comment | `⇧ C` | `Shift C` |
